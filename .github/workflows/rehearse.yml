@@ -8,6 +8,11 @@ on:
         description: Full commit SHA from sanops-cli-core
         required: true
         type: string
+      benchmark_sha:
+        description: Full commit SHA of the release scoring suite
+        required: true
+        type: string
+        default: b9092e3b165c4f5adba2c6814b02cd031528e3a6
 
 permissions:
   contents: read
@@ -28,12 +33,13 @@ jobs:
         shell: bash
     env:
       CORE_SHA: ${{ inputs.core_sha }}
+      BENCHMARK_SHA: ${{ inputs.benchmark_sha }}
       CGO_ENABLED: '0'
       GOTOOLCHAIN: local
       PYTHONUTF8: '1'
     steps:
-      - name: Validate the requested commit
-        run: '[[ "$CORE_SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - name: Validate the requested commits
+        run: '[[ "$CORE_SHA" =~ ^[0-9a-f]{40}$ && "$BENCHMARK_SHA" =~ ^[0-9a-f]{40}$ ]]'
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: '1.27.0'
@@ -44,7 +50,17 @@ jobs:
           ref: ${{ inputs.core_sha }}
           ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
           persist-credentials: false
+          path: sanops-cli-core
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          repository: ${{ github.repository_owner }}/sanops-cli-benchmark
+          ref: ${{ inputs.benchmark_sha }}
+          ssh-key: ${{ secrets.BENCHMARK_DEPLOY_KEY }}
+          persist-credentials: false
+          fetch-depth: 0
+          path: sanops-cli-benchmark
       - name: Test and build the selected release
+        working-directory: sanops-cli-core
         env:
           TARGET: ${{ matrix.target }}
         run: |
@@ -52,7 +68,33 @@ jobs:
           go vet ./... > "$RUNNER_TEMP/vet.log" 2>&1
           go test -count=1 ./... > "$RUNNER_TEMP/test.log" 2>&1
           python release/build.py --target "$TARGET" --out dist > "$RUNNER_TEMP/build.log" 2>&1
-      - name: Smoke-test the built ZIP and record its digest
+      - name: Score the built ZIP including the release smoke test
         run: |
-          python release/public/tools/smoke.py dist/*.zip > "$RUNNER_TEMP/smoke.log" 2>&1
-          python -c "import hashlib, pathlib; p, = pathlib.Path('dist').glob('*.zip'); print(p.name, hashlib.sha256(p.read_bytes()).hexdigest())"
+          test "$(git -C sanops-cli-benchmark rev-parse HEAD)" = "$BENCHMARK_SHA"
+          python -X utf8 sanops-cli-benchmark/tools/run_all.py --zip sanops-cli-core/dist/*.zip \
+            --out "$RUNNER_TEMP/acceptance" \
+            > "$RUNNER_TEMP/acceptance.log" 2>&1
+      - name: Record the release digest and acceptance totals
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          out = Path(os.environ["RUNNER_TEMP"]) / "acceptance"
+          report = json.loads((out / "summary.json").read_bytes())
+          assert report["target"] == os.environ["TARGET"]
+          assert report["commit"] == os.environ["CORE_SHA"] and report["benchmarkCommit"] == os.environ["BENCHMARK_SHA"]
+          print("ZIP SHA-256", report["archiveSHA256"])
+          print("Passed", len(report["cases"]), "cases,", report["totalCaseChecks"], "checks,", len(report["suites"]), "suites")
+          if report["target"] == "darwin-arm64":
+              history = json.loads((out / "suites/legacy/record.json").read_bytes())
+              assert history["coreCommit"] == report["commit"] and history["benchmarkCommit"] == report["benchmarkCommit"]
+              assert history["binarySHA256"] == report["binarySHA256"]
+              counts = [history[k] for k in ("resourcePlanningDirect", "directHistorical", "scoredWithFrozenPackageAndReplayed",
+                                             "totalCovered", "matchingHistoricalPlans", "matchingHistoricalExplanations")]
+              assert counts == [154, 559, 90, 803, 27, 13], counts
+              print("803 historical controls passed, including 90 frozen checks. 27 plans and 13 explanations matched.")
+          PY
