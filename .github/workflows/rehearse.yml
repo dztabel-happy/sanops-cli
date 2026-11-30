@@ -44,33 +44,50 @@ jobs:
         with:
           go-version: '1.27.0'
           cache: false
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          repository: ${{ github.repository_owner }}/sanops-cli-core
-          ref: ${{ inputs.core_sha }}
-          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
-          persist-credentials: false
-          path: sanops-cli-core
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-        with:
-          repository: ${{ github.repository_owner }}/sanops-cli-benchmark
-          ref: ${{ inputs.benchmark_sha }}
-          ssh-key: ${{ secrets.BENCHMARK_DEPLOY_KEY }}
-          persist-credentials: false
-          fetch-depth: 0
-          path: sanops-cli-benchmark
+      - name: Check out the reviewed core commit
+        env:
+          PRIVATE_REPO: sanops-cli-core
+          SOURCE_SHA: ${{ inputs.core_sha }}
+          DEPLOY_KEY: ${{ secrets.CORE_DEPLOY_KEY }}
+        run: &private-checkout |
+          umask 077
+          key=$(mktemp)
+          hosts=$(mktemp)
+          trap 'rm -f -- "$key" "$hosts"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$key"
+          unset DEPLOY_KEY
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$hosts"
+
+          # The scorer reads the commit history of its fixtures.
+          depth=()
+          if [[ "$PRIVATE_REPO" == sanops-cli-core ]]; then
+            depth=(--depth=1)
+          fi
+          {
+            git init --quiet "$PRIVATE_REPO"
+            git -C "$PRIVATE_REPO" remote add origin "git@github.com:$GITHUB_REPOSITORY_OWNER/$PRIVATE_REPO.git"
+            GIT_SSH_COMMAND="/usr/bin/ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$hosts' -i '$key'" \
+              git -C "$PRIVATE_REPO" fetch --quiet --no-tags "${depth[@]}" origin "$SOURCE_SHA"
+            rm -f -- "$key" "$hosts"
+            git -C "$PRIVATE_REPO" checkout --quiet --detach FETCH_HEAD
+            test "$(git -C "$PRIVATE_REPO" rev-parse HEAD)" = "$SOURCE_SHA"
+          } > "$RUNNER_TEMP/$PRIVATE_REPO-checkout.log" 2>&1
+      - name: Check out the reviewed benchmark commit
+        env:
+          PRIVATE_REPO: sanops-cli-benchmark
+          SOURCE_SHA: ${{ inputs.benchmark_sha }}
+          DEPLOY_KEY: ${{ secrets.BENCHMARK_DEPLOY_KEY }}
+        run: *private-checkout
       - name: Test and build the selected release
         working-directory: sanops-cli-core
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          test "$(git rev-parse HEAD)" = "$CORE_SHA"
           go vet ./... > "$RUNNER_TEMP/vet.log" 2>&1
           go test -count=1 ./... > "$RUNNER_TEMP/test.log" 2>&1
           python release/build.py --target "$TARGET" --out dist > "$RUNNER_TEMP/build.log" 2>&1
       - name: Score the built ZIP including the release smoke test
         run: |
-          test "$(git -C sanops-cli-benchmark rev-parse HEAD)" = "$BENCHMARK_SHA"
           python -X utf8 sanops-cli-benchmark/tools/run_all.py --zip sanops-cli-core/dist/*.zip \
             --out "$RUNNER_TEMP/acceptance" \
             > "$RUNNER_TEMP/acceptance.log" 2>&1
